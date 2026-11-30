@@ -1,0 +1,11 @@
+.page{min-height:75vh;background:var(--surface-soft);display:grid;place-items:center;padding:70px 20px 110px}
+.card{width:min(100%,650px);background:var(--surface);padding:44px 48px;box-shadow:var(--shadow)}
+.icon{width:56px;height:56px;display:grid;place-items:center;background:var(--positive-soft);border-radius:50%;color:var(--positive);margin-bottom:22px}
+.card h1{font-size:clamp(2.1rem,4vw,3.2rem);margin:13px 0 15px}
+.intro{color:var(--muted);font-size:15px}
+.lines{border-top:1px solid var(--line);border-bottom:1px solid var(--line);margin:28px 0;padding:14px 0}
+.lines>div{display:flex;justify-content:space-between;gap:20px;padding:8px 0;font-size:14px}
+.lines strong{white-space:nowrap}
+.lines .total{border-top:1px solid var(--line);margin-top:12px;padding-top:20px;font-size:18px}
+.actions{display:flex;gap:12px;flex-wrap:wrap}
+@media(max-width:540px){.card{padding:36px 23px}.actions .button{width:100%}}
