@@ -9,6 +9,8 @@ import { fetchJson, money } from "@/lib/api";
 import { AdminIncome, type MonthRevenue } from "@/components/admin-income";
 import { AdminOrders, type AdminOrder } from "@/components/admin-orders";
 import { AdminProductCatalog, type AdminProductSummary } from "@/components/admin-product-catalog";
+import { useSession } from "@/components/session";
+import { ProfilePhotoEditor } from "@/components/profile-photo";
 import "./portal.css";
 
 type Overview = {
@@ -36,6 +38,9 @@ type View = (typeof views)[number]["id"];
 
 export default function AdminPage() {
   const router = useRouter();
+  const { session, signOut } = useSession();
+  const role = session?.role;
+  const checkingSession = session === undefined;
   const [data, setData] = useState<Overview | null>(null);
   const [error, setError] = useState("");
   const [attempt, setAttempt] = useState(0);
@@ -43,17 +48,13 @@ export default function AdminPage() {
   const tabs = useRef<Partial<Record<View, HTMLButtonElement>>>({});
 
   useEffect(() => {
+    if (checkingSession) return;
+    if (role !== "admin") {
+      router.replace(role === "customer" ? "/account" : "/admin/login");
+      return;
+    }
     const controller = new AbortController();
     async function load() {
-      try {
-        const session = await fetchJson<{ role: string }>("/auth/session", { signal: controller.signal });
-        if (controller.signal.aborted) return;
-        if (session.role !== "admin") { router.replace("/admin/login"); return; }
-      } catch {
-        if (!controller.signal.aborted) router.replace("/admin/login");
-        return;
-      }
-
       try {
         const report = await fetchJson<Overview>("/admin/overview", { signal: controller.signal });
         if (!controller.signal.aborted) setData(report);
@@ -63,7 +64,7 @@ export default function AdminPage() {
     }
     void load();
     return () => controller.abort();
-  }, [router, attempt]);
+  }, [router, attempt, role, checkingSession]);
 
   useEffect(() => {
     function readHash() {
@@ -93,10 +94,16 @@ export default function AdminPage() {
   }
 
   async function logout() {
-    try { await fetchJson("/auth/logout", { method: "POST" }); } finally { router.push("/admin/login"); }
+    try {
+      await signOut();
+      router.replace("/admin/login");
+    } catch {
+      setData(null);
+      setError("Sign-out failed. Try again.");
+    }
   }
 
-  if (!data) return (
+  if (role !== "admin" || !data) return (
     <main className="admin-page container">
       {error ? (
         <>
@@ -110,7 +117,7 @@ export default function AdminPage() {
   return (
     <main className="admin-page admin-portal container">
       <header className="portal-toolbar">
-        <span className="eyebrow">ADMIN · {BRAND_NAME}</span>
+        <div className="portal-identity"><span className="eyebrow">ADMIN · {BRAND_NAME}</span><ProfilePhotoEditor /></div>
         <div className="portal-actions">
           <Link className="portal-store-link" href="/">View store <ArrowUpRight size={15} aria-hidden="true" /></Link>
           <button className="button button-outline" type="button" onClick={logout}>Sign out</button>

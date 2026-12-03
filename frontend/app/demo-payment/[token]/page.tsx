@@ -34,7 +34,7 @@ export default function DemoPaymentPage() {
     <h1>Confirm your order</h1>
     <p className={styles.intro}>This is a simulated payment. No payment is charged and no items are shipped.</p>
     {order ? <>
-      <div className={styles.lines}>{order.items.map((item, index) => <div key={index}><span>{item.name} × {item.quantity}</span><strong>{money(Number(item.unit_price_bdt) * item.quantity)}</strong></div>)}<div><span>Delivery</span><strong>{money(order.shipping_bdt)}</strong></div><div className={styles.total}><span>Order total</span><strong>{money(order.total_bdt)}</strong></div></div>
+      <div className={styles.lines}>{order.items.map((item, index) => <div key={index}><span>{item.name} × {item.quantity}</span><strong>{money(Number(item.unit_price_bdt) * item.quantity)}</strong></div>)}<div><span>Delivery</span><strong>{money(order.shipping_bdt)}</strong></div>{Number(order.discount_bdt) > 0 && <div><span>Coin discount</span><strong>−{money(Number(order.discount_bdt))}</strong></div>}<div className={styles.total}><span>Order total</span><strong>{money(order.total_bdt)}</strong></div></div>
       {order.status === "pending" ? <div className={styles.actions}><button className="button button-dark" disabled={busy} onClick={() => finish("complete")}><CheckCircle2 size={18} /> {busy ? "Updating…" : "Complete order"}</button><button className="button button-outline" disabled={busy} onClick={() => finish("cancel")}>Cancel checkout</button></div> : <Link className="button button-dark" href={`/order/${encodeURIComponent(token)}`}>View order status</Link>}
     </> : !error && <p>Loading your order…</p>}
     {error && <p className="form-error" role="alert">{error}</p>}

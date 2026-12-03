@@ -18,6 +18,26 @@ class User(Base):
         DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)
     )
 
+class ProfilePhoto(Base):
+    __tablename__ = "profile_photos"
+
+    role: Mapped[str] = mapped_column(String(10), primary_key=True)
+    email: Mapped[str] = mapped_column(String(150), primary_key=True)
+    avatar: Mapped[str] = mapped_column(Text)
+
+
+class CustomerDelivery(Base):
+    __tablename__ = "customer_delivery"
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)
+    customer_name: Mapped[str | None] = mapped_column(String(100))
+    email: Mapped[str | None] = mapped_column(String(150))
+    phone: Mapped[str | None] = mapped_column(String(25))
+    address: Mapped[str | None] = mapped_column(String(255))
+    city: Mapped[str | None] = mapped_column(String(100))
+    postcode: Mapped[str | None] = mapped_column(String(4))
+
+
 class Product(Base):
     __tablename__ = "products"
 
@@ -49,9 +69,11 @@ class Order(Base):
     postcode: Mapped[str] = mapped_column(String(20))
     subtotal_bdt: Mapped[Decimal] = mapped_column(Numeric(10, 2))
     shipping_bdt: Mapped[Decimal] = mapped_column(Numeric(10, 2))
+    discount_bdt: Mapped[Decimal] = mapped_column(Numeric(10, 2), server_default="0")
     total_bdt: Mapped[Decimal] = mapped_column(Numeric(10, 2))
     status: Mapped[str] = mapped_column(String(30), default="pending")
     provider_validation_id: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    gateway_session_key: Mapped[str | None] = mapped_column(String(80), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)
     )

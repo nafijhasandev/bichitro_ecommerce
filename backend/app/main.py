@@ -7,21 +7,22 @@ from datetime import date, datetime, time, timezone
 from zoneinfo import ZoneInfo
 import secrets
 from contextlib import asynccontextmanager
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from urllib.parse import quote
 
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse
-from sqlalchemy import inspect, or_, select, text
+from sqlalchemy import delete, inspect, or_, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
 from .database import Base, SessionLocal, engine, get_db
-from .models import Order, OrderItem, Product, User
-from .payment import create_gateway_session, credentials, payment_matches_order, validate_payment
-from .schemas import CustomerRegisterIn, LoginIn, OrderIn, ProductCostIn, ProductCreateIn, ProductOut, ProductPriceIn
+from .models import CustomerDelivery, Order, OrderItem, Product, ProfilePhoto, User
+from .payment import check_gateway_session, create_gateway_session, credentials, payment_matches_order, validate_payment
+from .schemas import (CustomerRegisterIn, DeliveryProfileIn, LoginIn, OrderIn, ProductCostIn,
+                      ProductCreateIn, ProductOut, ProductPriceIn, ProfilePhotoIn)
 from .seed import seed_products
 from .auth import clear_session_cookie, hash_password, read_session, require_admin, set_session_cookie, verify_password
 
@@ -29,7 +30,7 @@ from .auth import clear_session_cookie, hash_password, read_session, require_adm
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     Base.metadata.create_all(bind=engine)
-    ensure_optional_cost_columns()
+    ensure_legacy_columns()
     with SessionLocal() as db:
         seed_products(db)
     yield
@@ -47,18 +48,31 @@ app.add_middleware(
 
 
 
-def ensure_optional_cost_columns() -> None:
+COINS_PER_ORDER = 10
+REWARD_COST = 1000
+REWARD_PERCENT = 20
+
+
+def ensure_legacy_columns() -> None:
     inspector = inspect(engine)
     tables = set(inspector.get_table_names())
-    changes = {
-        "products": ("cost_bdt", "NUMERIC(10, 2) NULL"),
-        "order_items": ("unit_cost_bdt", "NUMERIC(10, 2) NULL"),
-        "orders": ("user_id", "INTEGER NULL"),
-    }
-    for table, (column, definition) in changes.items():
+    changes = [
+        ("products", "cost_bdt", "NUMERIC(10, 2) NULL"),
+        ("order_items", "unit_cost_bdt", "NUMERIC(10, 2) NULL"),
+        ("orders", "user_id", "INTEGER NULL"),
+        ("orders", "discount_bdt", "NUMERIC(10, 2) NOT NULL DEFAULT 0"),
+        ("orders", "gateway_session_key", "VARCHAR(80) NULL"),
+    ]
+    for table, column, definition in changes:
         if table in tables and column not in {item["name"] for item in inspector.get_columns(table)}:
             with engine.begin() as connection:
                 connection.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} {definition}"))
+
+
+def gross_profit_for(order: Order) -> Decimal:
+    return order.subtotal_bdt - order.discount_bdt - sum(
+        (item.unit_cost_bdt * item.quantity for item in order.items), Decimal("0.00")
+    )
 
 
 def _serialize_order(order: Order, include_buyer: bool = True) -> dict:
@@ -67,9 +81,7 @@ def _serialize_order(order: Order, include_buyer: bool = True) -> dict:
         created_at = created_at.replace(tzinfo=timezone.utc)
     gross_profit = None
     if order.status == "paid" and all(item.unit_cost_bdt is not None for item in order.items):
-        gross_profit = order.subtotal_bdt - sum(
-            (item.unit_cost_bdt * item.quantity for item in order.items), Decimal("0.00")
-        )
+        gross_profit = gross_profit_for(order)
     result = {
         "id": order.id,
         "transaction_id": order.transaction_id,
@@ -77,6 +89,8 @@ def _serialize_order(order: Order, include_buyer: bool = True) -> dict:
         "created_at": created_at.isoformat(),
         "subtotal_bdt": str(order.subtotal_bdt),
         "shipping_bdt": str(order.shipping_bdt),
+        "discount_bdt": str(order.discount_bdt),
+        "coins_earned": COINS_PER_ORDER if order.user_id and order.status == "paid" else 0,
         "total_bdt": str(order.total_bdt),
         "gross_profit_bdt": str(gross_profit) if gross_profit is not None else None,
         "items": [{
@@ -147,7 +161,7 @@ def register_customer(body: CustomerRegisterIn, response: Response, db: Session 
         db.rollback()
         raise HTTPException(409, "An account with this email already exists") from exc
     set_session_cookie(response, user.email, "customer")
-    return {"email": user.email, "full_name": user.full_name, "role": "customer"}
+    return {"email": user.email, "full_name": user.full_name, "role": "customer", "avatar": None}
 
 
 @app.post("/auth/login")
@@ -157,11 +171,11 @@ def login_customer(body: LoginIn, response: Response, db: Session = Depends(get_
     if not user or not verify_password(body.password, user.password_hash):
         raise HTTPException(401, "Email or password is incorrect")
     set_session_cookie(response, user.email, "customer")
-    return {"email": user.email, "full_name": user.full_name, "role": "customer"}
+    return profile_session(db, user.email, "customer", user.full_name)
 
 
 @app.post("/auth/admin/login")
-def login_admin(body: LoginIn, response: Response):
+def login_admin(body: LoginIn, response: Response, db: Session = Depends(get_db)):
     admin_email = os.getenv("ADMIN_EMAIL", "").strip().lower()
     admin_password = os.getenv("ADMIN_PASSWORD", "")
     if not admin_email or not admin_password:
@@ -171,18 +185,45 @@ def login_admin(body: LoginIn, response: Response):
     if not email_ok or not password_ok:
         raise HTTPException(401, "Email or password is incorrect")
     set_session_cookie(response, admin_email, "admin")
-    return {"email": admin_email, "role": "admin"}
+    return profile_session(db, admin_email, "admin")
+
+
+def profile_session(db: Session, email: str, role: str, full_name: str | None = None) -> dict:
+    photo = db.get(ProfilePhoto, (role, email))
+    return {"email": email, "full_name": full_name, "role": role, "avatar": photo.avatar if photo else None}
 
 
 @app.get("/auth/session")
 def auth_session(request: Request, db: Session = Depends(get_db)):
     session = read_session(request)
     if session["role"] == "admin":
-        return {"email": session["email"], "role": "admin"}
+        return profile_session(db, session["email"], "admin")
     user = db.scalar(select(User).where(User.email == session["email"]))
     if not user:
         raise HTTPException(401, "Please sign in")
-    return {"email": user.email, "full_name": user.full_name, "role": "customer"}
+    return profile_session(db, user.email, "customer", user.full_name)
+
+
+@app.patch("/auth/profile/photo")
+def update_profile_photo(body: ProfilePhotoIn, request: Request, db: Session = Depends(get_db)):
+    session = read_session(request)
+    email, role = session["email"], session["role"]
+    if role == "customer" and db.scalar(select(User.id).where(User.email == email)) is None:
+        raise HTTPException(401, "Please sign in")
+    matching = (ProfilePhoto.role == role, ProfilePhoto.email == email)
+    if body.avatar is None:
+        db.execute(delete(ProfilePhoto).where(*matching))
+    else:
+        save = update(ProfilePhoto).where(*matching).values(avatar=body.avatar)
+        if not db.execute(save).rowcount:
+            db.add(ProfilePhoto(role=role, email=email, avatar=body.avatar))
+            try:
+                db.flush()
+            except IntegrityError:
+                db.rollback()
+                db.execute(save)
+    db.commit()
+    return {"avatar": body.avatar}
 
 
 @app.post("/auth/logout")
@@ -191,19 +232,96 @@ def logout(response: Response):
     return {"ok": True}
 
 
-@app.get("/auth/orders")
-def customer_orders(request: Request, db: Session = Depends(get_db)):
+def signed_in_customer(request: Request, db: Session, *, lock: bool = False) -> User:
     session = read_session(request)
     if session["role"] != "customer":
         raise HTTPException(403, "Customer account required")
-    user = db.scalar(select(User).where(User.email == session["email"]))
+    statement = select(User).where(User.email == session["email"])
+    user = db.scalar(statement.with_for_update() if lock else statement)
     if not user:
         raise HTTPException(401, "Please sign in")
+    return user
+
+
+def delivery_defaults(user: User, details: CustomerDelivery | None) -> dict:
+    saved = {key: getattr(details, key, None) for key in DeliveryProfileIn.model_fields}
+    saved["customer_name"] = saved["customer_name"] or user.full_name
+    saved["email"] = saved["email"] or user.email
+    return saved
+
+
+@app.get("/auth/profile/delivery")
+def get_delivery_profile(request: Request, db: Session = Depends(get_db)):
+    user = signed_in_customer(request, db)
+    return delivery_defaults(user, db.get(CustomerDelivery, user.id))
+
+
+@app.patch("/auth/profile/delivery")
+def update_delivery_profile(body: DeliveryProfileIn, request: Request, db: Session = Depends(get_db)):
+    user = signed_in_customer(request, db, lock=True)
+    details = db.get(CustomerDelivery, user.id)
+    if details is None:
+        details = CustomerDelivery(user_id=user.id)
+        db.add(details)
+    for field, value in body.model_dump(exclude_unset=True).items():
+        setattr(details, field, value)
+    db.commit()
+    return delivery_defaults(user, details)
+
+
+@app.get("/auth/orders")
+def customer_orders(request: Request, db: Session = Depends(get_db)):
+    user = signed_in_customer(request, db)
     orders = db.scalars(
         select(Order).options(selectinload(Order.items)).where(Order.user_id == user.id)
         .order_by(Order.created_at.desc()).limit(100)
     ).all()
-    return [_serialize_order(order) for order in orders]
+    return [_serialize_order(order, include_buyer=False) for order in orders]
+
+
+def customer_rewards(db: Session, user_id: int, *, lock: bool = False) -> dict:
+    statement = select(Order.status, Order.discount_bdt).where(
+        Order.user_id == user_id,
+        or_(Order.status == "paid", Order.discount_bdt > 0),
+    )
+    # Use a current read after locking the user, even under MySQL repeatable read.
+    rows = db.execute(statement.with_for_update() if lock else statement).all()
+    earned = sum(status == "paid" for status, _ in rows) * COINS_PER_ORDER
+    spent = sum(status == "paid" and discount > 0 for status, discount in rows) * REWARD_COST
+    held = sum(status in {"pending", "needs_review"} and discount > 0 for status, discount in rows) * REWARD_COST
+    return {"balance": max(0, earned - spent - held), "pending_coins": held,
+            "coins_per_order": COINS_PER_ORDER, "redemption_cost": REWARD_COST,
+            "discount_percent": REWARD_PERCENT}
+
+
+async def release_expired_reward(db: Session, order: Order) -> None:
+    if order.status != "pending" or not order.gateway_session_key:
+        return
+    try:
+        payment = await check_gateway_session(order.gateway_session_key)
+    except (httpx.HTTPError, ValueError, RuntimeError):
+        return
+    if not isinstance(payment, dict) or payment.get("APIConnect") != "DONE" or (
+        payment.get("sessionkey") != order.gateway_session_key or payment.get("tran_id") != order.transaction_id
+    ):
+        return
+    status = payment.get("status")
+    if status not in ("FAILED", "CANCELLED", "EXPIRED"):
+        return
+    db.execute(update(Order).where(Order.id == order.id, Order.status == "pending")
+               .values(status="failed" if status == "FAILED" else "cancelled"))
+    db.commit()
+
+
+@app.get("/auth/rewards")
+async def rewards(request: Request, db: Session = Depends(get_db)):
+    user_id = signed_in_customer(request, db).id
+    pending = db.scalars(select(Order).where(
+        Order.user_id == user_id, Order.status == "pending", Order.gateway_session_key.is_not(None)
+    ).order_by(Order.id).limit(3)).all()
+    for order in pending:
+        await release_expired_reward(db, order)
+    return customer_rewards(db, user_id)
 
 
 @app.get("/admin/overview")
@@ -237,9 +355,7 @@ def admin_overview(request: Request, db: Session = Depends(get_db)):
     current_profit_known = all(
         item.unit_cost_bdt is not None for order in this_paid for item in order.items
     )
-    current_profit = sum((order.subtotal_bdt - sum(
-        (item.unit_cost_bdt * item.quantity for item in order.items), Decimal("0.00")
-    ) for order in this_paid), Decimal("0.00")) if current_profit_known else None
+    current_profit = sum((gross_profit_for(order) for order in this_paid), Decimal("0.00")) if current_profit_known else None
     months = []
     cursor = date(now.year, now.month, 1)
     for offset in range(5, -1, -1):
@@ -353,12 +469,6 @@ async def create_order(body: OrderIn, request: Request, db: Session = Depends(ge
             raise ValueError("Shipping fee must be a nonnegative BDT amount")
     except Exception as exc:
         raise HTTPException(500, "Shipping fee is misconfigured") from exc
-    total = subtotal + shipping
-    if total < 10 or total > 500000:
-        raise HTTPException(400, "Order total is outside the payment gateway's BDT range")
-    if total != body.expected_total_bdt:
-        raise HTTPException(409, "Cart total changed. Please review the updated prices and try again.")
-
     account_user_id = None
     if request.cookies.get("aishop_session"):
         try:
@@ -368,6 +478,23 @@ async def create_order(body: OrderIn, request: Request, db: Session = Depends(ge
         except HTTPException:
             account_user_id = None
 
+    discount = Decimal("0.00")
+    if body.redeem_coins:
+        if account_user_id is None:
+            raise HTTPException(401, "Sign in as a customer to redeem coins")
+        db.scalar(select(User.id).where(User.id == account_user_id).with_for_update())
+        if customer_rewards(db, account_user_id, lock=True)["balance"] < REWARD_COST:
+            raise HTTPException(409, "You don’t have enough available coins for this discount")
+        discount = (subtotal * REWARD_PERCENT / 100).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        if not discount:
+            raise HTTPException(400, "The cart subtotal is too low for a coin discount")
+
+    total = subtotal + shipping - discount
+    if total < 10 or total > 500000:
+        raise HTTPException(400, "Order total is outside the payment gateway's BDT range")
+    if total != body.expected_total_bdt:
+        raise HTTPException(409, "Cart total changed. Please review the updated prices and try again.")
+
     order = Order(
         user_id=account_user_id,
         public_token=secrets.token_urlsafe(32),
@@ -375,18 +502,21 @@ async def create_order(body: OrderIn, request: Request, db: Session = Depends(ge
         customer_name=body.customer_name,
         email=str(body.email), phone=body.phone, address=body.address,
         city=body.city, postcode=body.postcode,
-        subtotal_bdt=subtotal, shipping_bdt=shipping, total_bdt=total,
+        subtotal_bdt=subtotal, shipping_bdt=shipping, discount_bdt=discount, total_bdt=total,
         status="pending", items=lines,
     )
     db.add(order)
     db.commit()
     try:
-        gateway_url = await create_gateway_session(order)
+        gateway_url, gateway_key = await create_gateway_session(order)
     except (httpx.HTTPError, ValueError, RuntimeError) as exc:
         # No shopper has been sent to the provider yet, so remove the unusable order.
         db.delete(order)
         db.commit()
         raise HTTPException(502, "Could not start payment. Please try again.") from exc
+    if gateway_key:
+        order.gateway_session_key = gateway_key
+        db.commit()
     return {"order_token": order.public_token, "checkout_url": gateway_url}
 
 
@@ -401,6 +531,8 @@ def get_order(token: str, db: Session = Depends(get_db)):
         "customer_name": order.customer_name,
         "subtotal_bdt": order.subtotal_bdt,
         "shipping_bdt": order.shipping_bdt,
+        "discount_bdt": order.discount_bdt,
+        "coins_earned": COINS_PER_ORDER if order.user_id and order.status == "paid" else 0,
         "total_bdt": order.total_bdt,
         "created_at": order.created_at,
         "items": [{"name": item.name_snapshot, "quantity": item.quantity,
@@ -434,7 +566,7 @@ async def settle_payment(db: Session, transaction_id: str, validation_id: str) -
                        .execution_options(populate_existing=True))
     if locked.status in {"paid", "needs_review"}:
         return token, True
-    if str(verified.get("risk_level", "")) != "0":
+    if locked.status != "pending" or str(verified.get("risk_level", "")) != "0":
         locked.status = "needs_review"
     else:
         ids = sorted(item.product_id for item in locked.items)
@@ -461,9 +593,10 @@ async def ipn(request: Request, db: Session = Depends(get_db)):
     if not transaction_id:
         raise HTTPException(400, "Missing payment identifiers")
     if data.get("status") in {"FAILED", "CANCELLED"}:
-        known = db.scalar(select(Order.id).where(Order.transaction_id == transaction_id))
-        if not known:
+        order = db.scalar(select(Order).where(Order.transaction_id == transaction_id))
+        if not order:
             raise HTTPException(404, "Unknown transaction")
+        await release_expired_reward(db, order)
         return {"received": True, "payment_confirmed": False}
     if not validation_id:
         raise HTTPException(400, "Missing payment identifiers")
@@ -483,6 +616,8 @@ async def payment_redirect(request: Request, db: Session, outcome: str):
         return RedirectResponse(f"{frontend_url}/checkout?error=unknown-order", status_code=303)
     if outcome == "success" and data.get("val_id"):
         await settle_payment(db, transaction_id, str(data["val_id"]))
+    elif outcome in {"fail", "cancel"}:
+        await release_expired_reward(db, order)
     return RedirectResponse(
         f"{frontend_url}/order/{quote(order.public_token)}?return={outcome}",
         status_code=303,

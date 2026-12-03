@@ -23,7 +23,7 @@ def public_api_url() -> str:
     return os.getenv("API_PUBLIC_URL", "http://localhost:8000").rstrip("/")
 
 
-async def create_gateway_session(order: Order) -> str:
+async def create_gateway_session(order: Order) -> tuple[str, str | None]:
     store_id, password = credentials()
     url = public_api_url()
     product_names = ", ".join(item.name_snapshot for item in order.items)[:255]
@@ -52,7 +52,22 @@ async def create_gateway_session(order: Order) -> str:
     parsed = urlparse(gateway_url)
     if parsed.scheme != "https" or parsed.hostname != urlparse(gateway_base()).hostname:
         raise RuntimeError("Payment gateway did not provide a usable checkout URL")
-    return gateway_url
+    session_key = payload.get("sessionkey")
+    if order.discount_bdt and (not isinstance(session_key, str) or not 0 < len(session_key) <= 80):
+        raise RuntimeError("Payment gateway did not provide a session key for the discounted order")
+    return gateway_url, session_key if order.discount_bdt else None
+
+
+async def check_gateway_session(session_key: str) -> dict:
+    store_id, password = credentials()
+    async with httpx.AsyncClient(timeout=3) as client:
+        response = await client.get(
+            f"{gateway_base()}/validator/api/merchantTransIDvalidationAPI.php",
+            params={"sessionkey": session_key, "store_id": store_id,
+                    "store_passwd": password, "v": "1", "format": "json"},
+        )
+        response.raise_for_status()
+        return response.json()
 
 
 async def validate_payment(validation_id: str) -> dict:

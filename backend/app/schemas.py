@@ -1,8 +1,22 @@
+from base64 import b64decode
+from binascii import Error as Base64Error
 from decimal import Decimal
 import re
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, EmailStr, Field, field_validator
+
+
+def validate_phone(value: str) -> str:
+    if not re.fullmatch(r"(?:\+?88)?01[3-9]\d{8}", value):
+        raise ValueError("Enter a Bangladesh mobile number, such as 01XXXXXXXXX")
+    return value
+
+
+def validate_postcode(value: str) -> str:
+    if not re.fullmatch(r"\d{4}", value):
+        raise ValueError("Enter a four-digit Bangladesh postcode")
+    return value
 
 
 class CartItemIn(BaseModel):
@@ -18,6 +32,7 @@ class OrderIn(BaseModel):
     city: str = Field(min_length=2, max_length=100)
     postcode: str = Field(min_length=3, max_length=20)
     expected_total_bdt: Decimal = Field(ge=10, le=500000, max_digits=10, decimal_places=2)
+    redeem_coins: bool = False
     items: list[CartItemIn] = Field(min_length=1, max_length=30)
 
     @field_validator("customer_name", "phone", "address", "city", "postcode")
@@ -31,16 +46,36 @@ class OrderIn(BaseModel):
     @field_validator("phone")
     @classmethod
     def valid_bangladesh_phone(cls, value: str) -> str:
-        if not re.fullmatch(r"(?:\+?88)?01[3-9]\d{8}", value):
-            raise ValueError("Enter a Bangladesh mobile number, such as 01XXXXXXXXX")
-        return value
+        return validate_phone(value)
 
     @field_validator("postcode")
     @classmethod
     def valid_postcode(cls, value: str) -> str:
-        if not re.fullmatch(r"\d{4}", value):
-            raise ValueError("Enter a four-digit Bangladesh postcode")
-        return value
+        return validate_postcode(value)
+
+
+class DeliveryProfileIn(BaseModel):
+    customer_name: str | None = Field(default=None, min_length=2, max_length=100)
+    email: EmailStr | None = Field(default=None, max_length=150)
+    phone: str | None = Field(default=None, max_length=25)
+    address: str | None = Field(default=None, min_length=5, max_length=255)
+    city: str | None = Field(default=None, min_length=2, max_length=100)
+    postcode: str | None = Field(default=None, max_length=4)
+
+    @field_validator("*", mode="before")
+    @classmethod
+    def normalize(cls, value):
+        return value.strip() or None if isinstance(value, str) else value
+
+    @field_validator("phone")
+    @classmethod
+    def check_phone(cls, value: str | None) -> str | None:
+        return validate_phone(value) if value is not None else None
+
+    @field_validator("postcode")
+    @classmethod
+    def check_postcode(cls, value: str | None) -> str | None:
+        return validate_postcode(value) if value is not None else None
 
 
 class ProductOut(BaseModel):
@@ -74,6 +109,25 @@ class CustomerRegisterIn(BaseModel):
 class LoginIn(BaseModel):
     email: EmailStr = Field(max_length=150)
     password: str = Field(min_length=1, max_length=128)
+
+
+class ProfilePhotoIn(BaseModel):
+    avatar: str | None = Field(max_length=60000)
+
+    @field_validator("avatar")
+    @classmethod
+    def validate_avatar(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        prefix = "data:image/jpeg;base64,"
+        if value.startswith(prefix):
+            try:
+                image = b64decode(value[len(prefix):], validate=True)
+                if image.startswith(b"\xff\xd8\xff") and image.endswith(b"\xff\xd9"):
+                    return value
+            except (Base64Error, ValueError):
+                pass
+        raise ValueError("Upload a valid profile photo")
 
 
 class ProductCostIn(BaseModel):

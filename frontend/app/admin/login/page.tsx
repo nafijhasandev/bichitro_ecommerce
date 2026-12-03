@@ -1,15 +1,20 @@
 "use client";
 
-import { FormEvent, useState } from "react";
+import { FormEvent, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { fetchJson } from "@/lib/api";
 import { PasswordField } from "@/components/password-field";
+import { profileHref, useSession, type Session } from "@/components/session";
 
 export default function AdminLoginPage() {
   const router = useRouter();
+  const { session, setSession } = useSession();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  useEffect(() => {
+    if (session) router.replace(profileHref(session));
+  }, [router, session]);
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -17,16 +22,18 @@ export default function AdminLoginPage() {
     setError("");
     const data = new FormData(event.currentTarget);
     try {
-      await fetchJson("/auth/admin/login", {
+      const account = await fetchJson<Session>("/auth/admin/login", {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify(Object.fromEntries(data.entries())),
       });
-      router.push("/admin");
+      setSession(account);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not sign in.");
       setBusy(false);
     }
   }
+
+  if (session !== null) return <main className="auth-page container"><p role="status">Checking your session…</p></main>;
 
   return <main className="auth-page container">
     <section className="auth-card">

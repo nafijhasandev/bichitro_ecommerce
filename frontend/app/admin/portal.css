@@ -22,6 +22,7 @@ html[data-theme="dark"] .admin-portal {
 .portal-toolbar,
 .portal-section-heading { justify-content: space-between; }
 .portal-toolbar { margin-bottom: 15px; }
+.portal-identity { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; }
 .portal-store-link {
   display: inline-flex;
   align-items: center;

@@ -4,6 +4,7 @@ import { CartProvider } from "@/components/cart";
 import { Header } from "@/components/header";
 import { Footer } from "@/components/footer";
 import { CatalogSearchProvider } from "@/components/catalog-search-state";
+import { SessionProvider } from "@/components/session";
 import { BRAND_NAME } from "@/lib/brand";
 import "./globals.css";
 import "./theme.css";
@@ -25,5 +26,5 @@ export const metadata: Metadata = {
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   const themeScript = `(()=>{let saved;try{saved=localStorage.getItem('nook-theme')}catch{}document.documentElement.dataset.theme=saved==='dark'||saved==='light'?saved:matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'})()`;
-  return <html lang="en" className={wordmarkFont.variable} data-scroll-behavior="smooth" suppressHydrationWarning><head><script dangerouslySetInnerHTML={{ __html: themeScript }} /></head><body><CartProvider><CatalogSearchProvider><Header />{children}<Footer /></CatalogSearchProvider></CartProvider></body></html>;
+  return <html lang="en" className={wordmarkFont.variable} data-scroll-behavior="smooth" suppressHydrationWarning><head><script dangerouslySetInnerHTML={{ __html: themeScript }} /></head><body><SessionProvider><CartProvider><CatalogSearchProvider><Header />{children}<Footer /></CatalogSearchProvider></CartProvider></SessionProvider></body></html>;
 }

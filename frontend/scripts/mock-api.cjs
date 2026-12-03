@@ -26,12 +26,19 @@ const products = rows.map(([id, slug, name, description, category, price_bdt, st
 const orders = new Map();
 const users = new Map();
 const sessions = new Map();
+const avatars = new Map();
+const deliveryProfiles = new Map();
 const shippingFee = 80;
+const coinsPerOrder = 10;
+const redemptionCost = 1000;
+const discountPercent = 20;
 const port = Number(process.env.MOCK_PORT || 8200);
 const origin = process.env.MOCK_FRONTEND_ORIGIN || "http://localhost:3100";
 const adminEmail = (process.env.MOCK_ADMIN_EMAIL || "admin@gmail.com").toLowerCase();
 const adminPassword = process.env.MOCK_ADMIN_PASSWORD || "admin123";
 const cookieName = "aishop_demo_session";
+const bdPhone = /^(?:\+?88)?01[3-9]\d{8}$/;
+const bdPostcode = /^\d{4}$/;
 
 function send(response, status, body, headers = {}) {
   response.writeHead(status, { "Content-Type": "application/json; charset=utf-8", ...headers });
@@ -43,6 +50,41 @@ function cookie(request) {
   return pair ? pair.slice(cookieName.length + 1) : "";
 }
 function currentSession(request) { return sessions.get(cookie(request)) || null; }
+function avatarKey(session) { return `${session.role}:${session.email}`; }
+function profileSession(session) {
+  return { ...session, full_name: session.role === "customer" ? users.get(session.email)?.full_name : null,
+    avatar: avatars.get(avatarKey(session)) || null };
+}
+function deliveryProfile(email) {
+  const saved = deliveryProfiles.get(email);
+  return {
+    customer_name: saved?.customer_name || users.get(email)?.full_name || null,
+    email: saved?.email || email,
+    phone: saved?.phone || null, address: saved?.address || null,
+    city: saved?.city || null, postcode: saved?.postcode || null,
+  };
+}
+function customerOrders(email) {
+  return [...orders.values()].filter((order) => order.account_email === email);
+}
+function customerRewards(email) {
+  let earned = 0;
+  let spent = 0;
+  let held = 0;
+  for (const order of customerOrders(email)) {
+    if (order.status === "paid") {
+      earned += coinsPerOrder;
+      if (Number(order.discount_bdt) > 0) spent += redemptionCost;
+    } else if (["pending", "needs_review"].includes(order.status) && Number(order.discount_bdt) > 0) {
+      held += redemptionCost;
+    }
+  }
+  return { balance: Math.max(0, earned - spent - held), pending_coins: held,
+    coins_per_order: coinsPerOrder, redemption_cost: redemptionCost, discount_percent: discountPercent };
+}
+function orderCoins(order) {
+  return order.account_email && order.status === "paid" ? coinsPerOrder : 0;
+}
 function requireAdmin(request, response) {
   const session = currentSession(request);
   if (!session || session.role !== "admin") { send(response, 401, { detail: "Administrator sign in required" }); return null; }
@@ -65,11 +107,11 @@ function verifyPassword(password, stored) {
     return timingSafeEqual(actual, expected);
   } catch { return false; }
 }
-async function readJson(request) {
+async function readJson(request, limit = 16000) {
   let raw = "";
   for await (const chunk of request) {
     raw += chunk;
-    if (raw.length > 16000) throw new Error("Request is too large");
+    if (raw.length > limit) throw new Error("Request is too large");
   }
   return JSON.parse(raw);
 }
@@ -136,7 +178,7 @@ async function createOrder(request, response) {
   const fields = ["customer_name", "email", "phone", "address", "city", "postcode"];
   if (!body || typeof body !== "object" ||
       fields.some((field) => typeof body[field] !== "string" || !body[field].trim()) ||
-      !/^(?:\+?88)?01[3-9]\d{8}$/.test(body.phone) || !/^\d{4}$/.test(body.postcode) ||
+      !bdPhone.test(body.phone) || !bdPostcode.test(body.postcode) ||
       !Array.isArray(body.items) || body.items.length < 1 || body.items.length > 30) {
     return send(response, 422, { detail: "Please complete all delivery details" });
   }
@@ -155,7 +197,21 @@ async function createOrder(request, response) {
     items.push({ name: product.name, product_id: product.id, unit_price_bdt: product.price_bdt,
       unit_cost_bdt: product.cost_bdt, quantity: line.quantity });
   }
-  const total = (subtotalCents + shippingFee * 100) / 100;
+  const session = currentSession(request);
+  const accountEmail = session?.role === "customer" ? session.email : null;
+  let discountCents = 0;
+  if (body.redeem_coins === true) {
+    if (!accountEmail) return send(response, 401, { detail: "Sign in as a customer to redeem coins" });
+    if (customerRewards(accountEmail).balance < redemptionCost) {
+      return send(response, 409, { detail: "You don’t have enough available coins for this discount" });
+    }
+    discountCents = Math.round(subtotalCents * discountPercent / 100);
+    if (!discountCents) return send(response, 400, { detail: "The cart subtotal is too low for a coin discount" });
+  }
+  const total = (subtotalCents + shippingFee * 100 - discountCents) / 100;
+  if (total < 10 || total > 500000) {
+    return send(response, 400, { detail: "Order total is outside the payment gateway's BDT range" });
+  }
   if (Number(body.expected_total_bdt) !== total) {
     return send(response, 409, { detail: "Cart total changed. Please review the updated prices and try again." });
   }
@@ -164,9 +220,10 @@ async function createOrder(request, response) {
     transaction_id: `DEMO${randomBytes(8).toString("hex")}`, status: "pending",
     customer_name: body.customer_name.trim(), email: body.email.trim().toLowerCase(),
     phone: body.phone.trim(), address: body.address.trim(), city: body.city.trim(), postcode: body.postcode.trim(),
-    subtotal_bdt: (subtotalCents / 100).toFixed(2), shipping_bdt: shippingFee.toFixed(2), total_bdt: total.toFixed(2),
+    subtotal_bdt: (subtotalCents / 100).toFixed(2), shipping_bdt: shippingFee.toFixed(2),
+    discount_bdt: (discountCents / 100).toFixed(2), total_bdt: total.toFixed(2),
     created_at: new Date().toISOString(), items,
-    account_email: currentSession(request)?.role === "customer" ? currentSession(request).email : null,
+    account_email: accountEmail,
   };
   orders.set(token, order);
   return send(response, 201, { order_token: token, checkout_url: `${origin}/demo-payment/${token}` });
@@ -208,15 +265,59 @@ const server = http.createServer(async (request, response) => {
       if (!user || !verifyPassword(String(body.password || ""), user.password_hash)) return send(response, 401, { detail: "Email or password is incorrect" });
     }
     makeSession(response, email, role);
-    const user = users.get(email);
-    return send(response, path === "/auth/register" ? 201 : 200,
-      role === "admin" ? { email, role } : { email, full_name: user?.full_name, role });
+    return send(response, path === "/auth/register" ? 201 : 200, profileSession({ email, role }));
   }
   if (request.method === "GET" && path === "/auth/session") {
     const session = currentSession(request);
     if (!session) return send(response, 401, { detail: "Please sign in" });
-    const user = users.get(session.email);
-    return send(response, 200, { ...session, ...(user ? { full_name: user.full_name } : {}) });
+    return send(response, 200, profileSession(session));
+  }
+  if (path === "/auth/profile/delivery" && ["GET", "PATCH"].includes(request.method)) {
+    const session = currentSession(request);
+    if (!session || session.role !== "customer") return send(response, 401, { detail: "Customer sign in required" });
+    if (request.method === "PATCH") {
+      let body;
+      try { body = await readJson(request); } catch { return send(response, 400, { detail: "Invalid delivery details" }); }
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        return send(response, 400, { detail: "Invalid delivery details" });
+      }
+      const saved = { ...deliveryProfiles.get(session.email) };
+      const lengths = { customer_name: [2, 100], email: [3, 150], phone: [11, 14], address: [5, 255], city: [2, 100], postcode: [4, 4] };
+      for (const [field, [min, max]] of Object.entries(lengths)) {
+        if (!(field in body)) continue;
+        const value = typeof body[field] === "string" ? body[field].trim() : body[field];
+        if (value !== null && value !== "" && (typeof value !== "string" || value.length < min || value.length > max)) {
+          return send(response, 422, { detail: "Check the length of your saved contact and delivery details" });
+        }
+        saved[field] = value || null;
+      }
+      if ((saved.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(saved.email)) ||
+          (saved.phone && !bdPhone.test(saved.phone)) || (saved.postcode && !bdPostcode.test(saved.postcode))) {
+        return send(response, 422, { detail: "Enter a valid email, Bangladesh mobile number, and four-digit postcode" });
+      }
+      deliveryProfiles.set(session.email, saved);
+    }
+    return send(response, 200, deliveryProfile(session.email));
+  }
+  if (request.method === "PATCH" && path === "/auth/profile/photo") {
+    const session = currentSession(request);
+    if (!session) return send(response, 401, { detail: "Please sign in" });
+    let body;
+    try { body = await readJson(request, 60100); } catch { return send(response, 400, { detail: "Invalid profile photo" }); }
+    const avatar = body?.avatar;
+    if (avatar === null) {
+      avatars.delete(avatarKey(session));
+    } else {
+      const base64 = typeof avatar === "string" && avatar.length <= 60000 ?
+        /^data:image\/jpeg;base64,([A-Za-z0-9+/]+={0,2})$/.exec(avatar)?.[1] : null;
+      const image = base64 && Buffer.from(base64, "base64");
+      if (!image || image.length < 5 || image[0] !== 255 || image[1] !== 216 || image[2] !== 255 ||
+          image[image.length - 2] !== 255 || image[image.length - 1] !== 217) {
+        return send(response, 422, { detail: "Upload a valid profile photo" });
+      }
+      avatars.set(avatarKey(session), avatar);
+    }
+    return send(response, 200, { avatar });
   }
   if (request.method === "POST" && path === "/auth/logout") {
     sessions.delete(cookie(request));
@@ -225,7 +326,13 @@ const server = http.createServer(async (request, response) => {
   if (request.method === "GET" && path === "/auth/orders") {
     const session = currentSession(request);
     if (!session || session.role !== "customer") return send(response, 401, { detail: "Customer sign in required" });
-    return send(response, 200, [...orders.values()].filter((order) => order.account_email === session.email));
+    const history = customerOrders(session.email).reverse().slice(0, 100);
+    return send(response, 200, history.map((order) => ({ ...order, coins_earned: orderCoins(order) })));
+  }
+  if (request.method === "GET" && path === "/auth/rewards") {
+    const session = currentSession(request);
+    if (!session || session.role !== "customer") return send(response, 401, { detail: "Customer sign in required" });
+    return send(response, 200, customerRewards(session.email));
   }
   if (request.method === "GET" && path === "/admin/overview") {
     if (!requireAdmin(request, response)) return;
@@ -239,7 +346,7 @@ const server = http.createServer(async (request, response) => {
     const thisPaid = paid.filter((order) => monthKey(order) === thisKey);
     const previousPaid = paid.filter((order) => monthKey(order) === prevKey);
     const profitComplete = thisPaid.every((order) => order.items.every((item) => item.unit_cost_bdt !== null));
-    const profit = profitComplete ? thisPaid.reduce((sum, order) => sum + moneyNumber(order.subtotal_bdt) -
+    const profit = profitComplete ? thisPaid.reduce((sum, order) => sum + moneyNumber(order.subtotal_bdt) - Number(order.discount_bdt) -
       order.items.reduce((itemsCost, item) => itemsCost + moneyNumber(item.unit_cost_bdt) * item.quantity, 0), 0) : null;
     const monthly = Array.from({ length: 6 }, (_, index) => {
       const month = new Date(now.getFullYear(), now.getMonth() - 5 + index, 1);
@@ -248,7 +355,7 @@ const server = http.createServer(async (request, response) => {
     });
     const enriched = all.map((order) => {
       const complete = order.items.every((item) => item.unit_cost_bdt !== null);
-      return { ...order, gross_profit_bdt: order.status === "paid" && complete ? (moneyNumber(order.subtotal_bdt) - order.items.reduce((sum, item) => sum + moneyNumber(item.unit_cost_bdt) * item.quantity, 0)).toFixed(2) : null };
+      return { ...order, gross_profit_bdt: order.status === "paid" && complete ? (moneyNumber(order.subtotal_bdt) - Number(order.discount_bdt) - order.items.reduce((sum, item) => sum + moneyNumber(item.unit_cost_bdt) * item.quantity, 0)).toFixed(2) : null };
     });
     return send(response, 200, {
       admin_email: adminEmail,
@@ -297,13 +404,15 @@ const server = http.createServer(async (request, response) => {
   if (request.method === "POST" && path === "/orders") return createOrder(request, response);
   if (request.method === "GET" && path.startsWith("/orders/")) {
     const order = orders.get(path.slice(8));
-    return send(response, order ? 200 : 404, order || { detail: "Demo order not found" });
+    return send(response, order ? 200 : 404, order ? { ...order, coins_earned: orderCoins(order) } : { detail: "Demo order not found" });
   }
   const match = /^\/demo-payments\/([^/]+)\/(complete|cancel)$/.exec(path);
   if (request.method === "POST" && match) {
     const order = orders.get(match[1]);
     if (!order) return send(response, 404, { detail: "Demo order not found" });
-    if (match[2] === "complete" && order.status === "pending") {
+    if (match[2] === "cancel" && order.status === "pending") {
+      order.status = "cancelled";
+    } else if (match[2] === "complete" && order.status === "pending") {
       const available = order.items.every((item) => {
         const product = products.find((entry) => entry.id === item.product_id);
         return product && product.stock >= item.quantity;

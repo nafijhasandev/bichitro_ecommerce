@@ -1,17 +1,22 @@
 "use client";
 
-import { FormEvent, useState } from "react";
+import { FormEvent, useEffect, useState } from "react";
 import { BRAND_NAME } from "@/lib/brand";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { fetchJson } from "@/lib/api";
 import { PasswordField } from "@/components/password-field";
+import { profileHref, useSession, type Session } from "@/components/session";
 
 export default function LoginPage() {
   const router = useRouter();
+  const { session, setSession } = useSession();
   const [registering, setRegistering] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  useEffect(() => {
+    if (session) router.replace(profileHref(session));
+  }, [router, session]);
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -20,15 +25,17 @@ export default function LoginPage() {
     const data = new FormData(event.currentTarget);
     const body = Object.fromEntries(data.entries());
     try {
-      await fetchJson(registering ? "/auth/register" : "/auth/login", {
+      const account = await fetchJson<Session>(registering ? "/auth/register" : "/auth/login", {
         method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
       });
-      router.push("/account");
+      setSession(account);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not sign in.");
       setBusy(false);
     }
   }
+
+  if (session !== null) return <main className="auth-page container"><p role="status">Opening your account…</p></main>;
 
   return <main className="auth-page container">
     <section className="auth-card">

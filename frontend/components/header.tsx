@@ -8,9 +8,12 @@ import { ThemeToggle } from "./theme-toggle";
 import { BrandLink } from "./brand-link";
 import { HeaderSearch } from "./header-search";
 import { HeaderCategories } from "./header-categories";
+import { profileHref, useSession } from "./session";
+import { ProfileAvatar } from "./profile-photo";
 
 export function Header() {
   const { count, setOpen } = useCart();
+  const { session } = useSession();
   const [menu, setMenu] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
   const menuButton = useRef<HTMLButtonElement>(null);
@@ -62,10 +65,12 @@ export function Header() {
             <Link href="/#featured" onClick={closeMenu}>New &amp; loved</Link>
             <Link href="/#story" onClick={closeMenu}>Our story</Link>
           </div>
-          <div className="menu-panel-auth">
-            <Link href="/login" onClick={closeMenu}>Login</Link>
-            <Link href="/admin/login" onClick={closeMenu}>Admin login</Link>
-          </div>
+          {session !== undefined && <div className="menu-panel-auth">
+            {session ? <Link className="menu-profile-link" href={profileHref(session)} onClick={closeMenu}><ProfileAvatar src={session.avatar} /> Profile</Link> : <>
+              <Link href="/login" onClick={closeMenu}>Login</Link>
+              <Link href="/admin/login" onClick={closeMenu}>Admin login</Link>
+            </>}
+          </div>}
         </nav>}
         <BrandLink onClick={closeMenu} />
       </div>
@@ -73,6 +78,9 @@ export function Header() {
       <div className="header-actions">
         <HeaderCategories />
         <ThemeToggle />
+        {session && <Link className="icon-button profile-button" href={profileHref(session)} aria-label="Profile" title="Profile">
+          <ProfileAvatar src={session.avatar} />
+        </Link>}
         <button type="button" className="bag-button" onClick={() => setOpen(true)} aria-label={`Open bag with ${count} items`} title="Open bag">
           <ShoppingBag size={21} />{count > 0 && <b>{count}</b>}
         </button>
